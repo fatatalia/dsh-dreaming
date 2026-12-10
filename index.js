@@ -16,6 +16,8 @@ import { join } from "node:path";
 import { DreamEngine } from "./lib/dream-engine.mjs";
 import { applyMemory } from "./lib/memory.mjs";
 import { EmbedClient } from "./lib/vec-embed.mjs";
+import { embedModels, rerankModels } from "./lib/vec-models.mjs";
+import { startDownload, downloadStatus } from "./lib/vec-download.mjs";
 import { probeModel, DEFAULT_DIR as VEC_DEFAULT_DIR, DEFAULT_FILE as VEC_DEFAULT_FILE, DEFAULT_REPO as VEC_DEFAULT_REPO } from "./lib/vec-model.mjs";
 import { applyPromptInjection, memoryStatus } from "./lib/inject.mjs";
 import { applySemanticInjection } from "./lib/vec-inject.mjs";
@@ -88,6 +90,13 @@ export const Config = z.object({
   semanticIntervalMin: z.number().default(10).volatile(),
   /** 最低相关度：低于此分不注入/不返回。0.62 由 24 个真实查询的分数分布定。 */
   semanticMinScore: z.number().default(0.62).volatile(),
+  /**
+   * 兜底门槛：strict 全空、但关键词路有结果时，关键词命中项退回的门槛。
+   * 0 = 不淘汰，只靠排序 + topK 截断。
+   * 出处：docs/retrieval-tuning-plan.md §3，对齐 OpenClaw manager.ts:805-840 的
+   * `const relaxedMinScore = 0`。**不是**给 minScore 打折，两者互斥使用。
+   */
+  semanticRelaxedMinScore: z.number().default(0).volatile(),
   /** 候选池大小（向量近邻取多少条参与混合打分）。2 核机器取 24 省算力。 */
   semanticCandidatePool: z.number().default(24).volatile(),
   /** 注入/返回条数。 */
@@ -104,6 +113,24 @@ export const Config = z.object({
   semanticModelRepo: z.string().default("").volatile(),
   /** 本地文件名。留空 = 内置默认文件名。 */
   semanticModelFile: z.string().default("").volatile(),
+  // ── 语义设置页重构（2026-12-09 第 6 步）────────────────────────────────
+  /*
+   * 六项全部 volatile：与上面 12 个语义字段一致，保存即进内存。
+   * ⚠️ volatile **只保证值落进内存与配置文件，不保证副作用发生** ——
+   * 模型/设备真变了要重启子进程，那件事由 setConfig 比对旧值后触发。
+   */
+  /** 嵌入模型 id。命中 lib/vec-models.mjs 的 MODEL_CATALOG；空 = 走 semanticModelRepo/File 旧路径。 */
+  semanticModelId: z.string().default("bge-m3-q8").volatile(),
+  /** 向量计算设备：auto（先 GPU 再回落）/ gpu（只 GPU，失败即不可用）/ cpu（强制 CPU）。 */
+  semanticDevice: z.string().default("auto").volatile(),
+  /** 重排序总开关。关 = 不加载 reranker、不发 IPC、零开销。 */
+  semanticRerankEnabled: z.boolean().default(false).volatile(),
+  /** 重排模型 id（kind="rerank" 的清单项）。 */
+  semanticRerankModelId: z.string().default("bge-reranker-v2-m3-q8").volatile(),
+  /** 送去重排的最多条数（从 candidatePool 里取前 N）。 */
+  semanticRerankCandidates: z.number().default(12).volatile(),
+  /** 重排打分阶段超时（毫秒）。超时按原序注入，不阻塞本轮。 */
+  semanticRerankTimeoutMs: z.number().default(400).volatile(),
 });
 
 // ── Typert wire schemas（宽松 parse，同 imessage 插件） ──────────────────────
@@ -170,11 +197,13 @@ const MANIFEST = {
 
 /** Remote service：读写 dreaming 配置（落盘 settings.yaml），保存后热更新引擎。 */
 class DreamingService extends TypertRemoteService {
-  constructor(ctx, scope, engine, llm) {
+  constructor(ctx, scope, engine, llm, hooks = null) {
     super(ctx, "dreaming");
     this.scope = scope;
     this.engine = engine;
     this.llm = llm;
+    /** 语义模型/设备变更的副作用（重启子进程），由 apply() 注入。 */
+    this.hooks = hooks;
   }
 
   /** 可用 provider 目录（注册了适配器的路由）。返回裸值，Typert 自动包装 ok/value。 */
@@ -260,6 +289,14 @@ class DreamingService extends TypertRemoteService {
       semanticModelDir: typeof v(snap?.semanticModelDir) === "string" ? v(snap.semanticModelDir) : "",
       semanticModelRepo: typeof v(snap?.semanticModelRepo) === "string" ? v(snap.semanticModelRepo) : "",
       semanticModelFile: typeof v(snap?.semanticModelFile) === "string" ? v(snap.semanticModelFile) : "",
+      // ── 语义设置页重构（2026-12-09）──
+      // 与 setConfig 白名单成对：只补一边 = 保存成功、重开回默认（文件头注释记的就是这个坑）。
+      semanticModelId: typeof v(snap?.semanticModelId) === "string" ? v(snap.semanticModelId) : "bge-m3-q8",
+      semanticDevice: typeof v(snap?.semanticDevice) === "string" ? v(snap.semanticDevice) : "auto",
+      semanticRerankEnabled: v(snap?.semanticRerankEnabled) === true,
+      semanticRerankModelId: typeof v(snap?.semanticRerankModelId) === "string" ? v(snap.semanticRerankModelId) : "bge-reranker-v2-m3-q8",
+      semanticRerankCandidates: typeof v(snap?.semanticRerankCandidates) === "number" ? v(snap.semanticRerankCandidates) : 12,
+      semanticRerankTimeoutMs: typeof v(snap?.semanticRerankTimeoutMs) === "number" ? v(snap.semanticRerankTimeoutMs) : 400,
       writable: true,
     };
   }
@@ -297,8 +334,38 @@ class DreamingService extends TypertRemoteService {
     if (typeof payload?.semanticModelDir === "string") patch.semanticModelDir = payload.semanticModelDir.trim();
     if (typeof payload?.semanticModelRepo === "string") patch.semanticModelRepo = payload.semanticModelRepo.trim();
     if (typeof payload?.semanticModelFile === "string") patch.semanticModelFile = payload.semanticModelFile.trim();
+    // ── 语义设置页重构（2026-12-09）──
+    // 六项都必须进白名单：漏一项的症状是「页面保存、刷新回默认」，全程零报错。
+    if (typeof payload?.semanticModelId === "string") patch.semanticModelId = payload.semanticModelId.trim();
+    if (typeof payload?.semanticDevice === "string") {
+      const d = payload.semanticDevice.trim().toLowerCase();
+      if (d === "auto" || d === "gpu" || d === "cpu") patch.semanticDevice = d;
+    }
+    if (typeof payload?.semanticRerankEnabled === "boolean") patch.semanticRerankEnabled = payload.semanticRerankEnabled;
+    if (typeof payload?.semanticRerankModelId === "string") patch.semanticRerankModelId = payload.semanticRerankModelId.trim();
+    if (typeof payload?.semanticRerankCandidates === "number" && payload.semanticRerankCandidates > 0) patch.semanticRerankCandidates = Math.min(48, Math.max(4, Math.floor(payload.semanticRerankCandidates)));
+    if (typeof payload?.semanticRerankTimeoutMs === "number" && payload.semanticRerankTimeoutMs > 0) patch.semanticRerankTimeoutMs = Math.min(3000, Math.max(100, Math.floor(payload.semanticRerankTimeoutMs)));
     if (Object.keys(patch).length === 0) return { ok: true };
+    const before = this.scope.get();
     await this.scope.update(patch);
+    /*
+     * 模型 / 设备真变了才重启子进程（2026-12-09）。
+     *
+     * volatile 只把值写进内存与配置文件，**不换模型文件、不换 llama backend** ——
+     * 不比对的话，页面保存成功、状态仍显示旧模型，指纹还会按旧 env 误报。
+     * 换模型**不删向量**：重建要在设置页显式点「重建索引」。
+     *
+     * 旧值必须用 v() 解包再比：volatile 字段在这份快照里可能是 Value 包装器，
+     * 两个包装器永远 !==（哪怕值相同），会导致每次保存都白重启一次子进程。
+     */
+    const val = (x) => (x && typeof x === "object" && typeof x.get === "function" ? x.get() : x);
+    const after = this.scope.get();
+    if (patch.semanticModelId !== undefined && val(after.semanticModelId) !== val(before.semanticModelId)) {
+      this.hooks?.onModelChange?.(val(after.semanticModelId));
+    }
+    if (patch.semanticDevice !== undefined && val(after.semanticDevice) !== val(before.semanticDevice)) {
+      this.hooks?.onDeviceChange?.(val(after.semanticDevice));
+    }
     // 热更新引擎（工作区/窗口/思考等级 + 重排下一次）。
     this.engine.setConfig({
       provider: patch.provider,
@@ -319,6 +386,18 @@ export function apply(ctx, config) {
     warn: (m) => { console.warn(`[dr:warn] ${m}`); try { Logger?.warn?.(m); } catch {} },
     error: (m) => { console.error(`[dr:err] ${m}`); try { Logger?.error?.(m); } catch {} },
   };
+
+  // ── 语义模型 / 设备的配置→环境变量同步（2026-12-09 第 6 步）──────────
+  /*
+   * 为什么必须有这一步：
+   *   `vec-store.wantedProfile()` 与嵌入子进程都从 process.env 读 DSH_VEC_MODEL_ID，
+   *   而 Config 里的 semanticModelId 是持久化在 profile 的 cordis.patch.yml 里的。
+   *   两者在启动时不会自动对齐 —— 配置存的是 gemma、env 没有，指纹就会拿
+   *   bge-m3 去校验 gemma 的库，**误报「需重建」或漏报**。
+   * 设备同理：子进程 fork 时读的是 DSH_VEC_DEVICE。
+   */
+  if (config?.semanticModelId?.get?.()) process.env.DSH_VEC_MODEL_ID = config.semanticModelId.get();
+  if (config?.semanticDevice?.get?.()) process.env.DSH_VEC_DEVICE = config.semanticDevice.get();
 
   // ── 记忆落库与检索（2026-11-20 从 dsh-fatatalia-memory 并入）──────────
   // 独立于梦境：memoryEnabled 关掉只停落库，梦境照跑；dreamingEnabled 反之。
@@ -344,8 +423,48 @@ export function apply(ctx, config) {
     modelDir: () => config?.semanticModelDir?.get?.() || null,
     modelRepo: () => config?.semanticModelRepo?.get?.() || VEC_DEFAULT_REPO,
     modelFile: () => config?.semanticModelFile?.get?.() || VEC_DEFAULT_FILE,
+    /*
+     * 清单 id 与计算设备（2026-12-09）。
+     * 两个都传函数：配置是 volatile，保存后这里立刻要读到新值；
+     * 传裸值等于把启动瞬间的配置冻死在客户端上。
+     * modelId 为空时 start() 会回落 env / 旧的三字段路径。
+     */
+    modelId: () => config?.semanticModelId?.get?.() || null,
+    device: () => config?.semanticDevice?.get?.() || "auto",
+    /*
+     * 重排模型 id（2026-12-09 第 8 步）。
+     * 只传 id，不在这里解析路径：reranker 是懒加载的可选项，
+     * 路径探测交给子进程（缺文件也只是一次 rank_error，不影响嵌入启动）。
+     */
+    rerankModelId: () => config?.semanticRerankModelId?.get?.() || null,
     onProgress: onDownloadProgress,
   });
+
+  /**
+   * 语义模型 / 设备变更的副作用（2026-12-09 第 6 步）。
+   *
+   * setConfig 只负责比对旧值、判断「真变了」；真正重启子进程在这里。
+   * 为什么用 hook 而不是在 setConfig 里直接调 embedClient：
+   *   DreamingService 是独立的类，拿不到 apply() 闭包里的 embedClient。
+   * 失败只记日志 + 写进 embedClient.modelError（switchModel 内部已写），
+   * 设置页通过 vectorStatus 能看出「为什么没生效」。
+   */
+  const semanticHooks = {
+    onModelChange: (modelId) => {
+      // 先落 env 再重启：子进程 fork 与指纹校验都以 env 为准
+      if (modelId) process.env.DSH_VEC_MODEL_ID = modelId;
+      embedClient.switchModel(modelId).catch((e) => {
+        log.warn(`切换嵌入模型失败（${modelId}）：${e instanceof Error ? e.message : e}`);
+      });
+    },
+    onDeviceChange: (device) => {
+      const d = ["auto", "gpu", "cpu"].includes(device) ? device : "auto";
+      process.env.DSH_VEC_DEVICE = d;
+      embedClient.switchDevice(d).catch((e) => {
+        log.warn(`切换计算设备失败（${d}）：${e instanceof Error ? e.message : e}`);
+      });
+    },
+  };
 
   /** 取数值配置，非法值一律回落默认 —— 公共插件不能因为填了脏数据就崩。 */
   const numCfg = (get, fallback, min, max) => {
@@ -360,11 +479,33 @@ export function apply(ctx, config) {
     enabled: () => config?.semanticEnabled?.get?.() === true,
     autoInject: () => config?.semanticAutoInject?.get?.() !== false,
     minScore: () => numCfg(config?.semanticMinScore?.get?.(), 0.62, 0, 1),
+    // 兜底门槛，默认 0：出处见 Config 里 semanticRelaxedMinScore 的注释。
+    relaxedMinScore: () => numCfg(config?.semanticRelaxedMinScore?.get?.(), 0, 0, 1),
     candidatePool: () => numCfg(config?.semanticCandidatePool?.get?.(), 24, 1, 200),
     topK: () => numCfg(config?.semanticTopK?.get?.(), 6, 1, 20),
     vectorWeight: () => numCfg(config?.semanticVectorWeight?.get?.(), 0.7, 0, 1),
     maxSnippetChars: () => numCfg(config?.semanticMaxSnippetChars?.get?.(), 200, 50, 2000),
     intervalMin: () => numCfg(config?.semanticIntervalMin?.get?.(), 10, 1, 1440),
+    /*
+     * 语义设置页重构（2026-12-09 第 6 步）。
+     * 这四个是「后端逻辑要读、但此前只有 Config 定义没有访问器」的字段 ——
+     * 少了它们，setConfig 白名单收得进去，后端仍然走硬编码默认值。
+     */
+    modelId: () => String(config?.semanticModelId?.get?.() || ""),
+    device: () => {
+      const d = String(config?.semanticDevice?.get?.() || "auto").trim().toLowerCase();
+      return d === "gpu" || d === "cpu" ? d : "auto";
+    },
+    rerankEnabled: () => config?.semanticRerankEnabled?.get?.() === true,
+    rerankModelId: () => String(config?.semanticRerankModelId?.get?.() || "bge-reranker-v2-m3-q8"),
+    rerankCandidates: () => numCfg(config?.semanticRerankCandidates?.get?.(), 12, 4, 48),
+    rerankTimeoutMs: () => numCfg(config?.semanticRerankTimeoutMs?.get?.(), 400, 100, 3000),
+    /**
+     * 打分函数（2026-12-09 第 8 步）。
+     * vec-rerank.mjs 只认「能拿分数」这一件事，进程/IPC/降级全在 EmbedClient 里。
+     * 失败返回 {error}，成功返回 {scores}；两者都不是异常。
+     */
+    rank: (q, docs, timeoutMs) => embedClient.rerank(q, docs, timeoutMs),
     /** 查询嵌入。失败返回 null，调用方自动回落关键词路。 */
     embedQuery: async (q) => {
       try { return await embedClient.embedOne(q); } catch { return null; }
@@ -425,6 +566,23 @@ export function apply(ctx, config) {
     topK: semantic.topK,
     minScore: semantic.minScore,
     maxSnippetChars: semantic.maxSnippetChars,
+    /*
+     * RERANK-PLAN §1 实测：链路 A 的 cfg 一直漏传 candidatePool，
+     * 页面上的「候选池」对注入链完全无效（只对模型主动检索那条路生效）。
+     * 第 8 步做 rerank 时要靠它把 KNN 从 topK 提到候选池大小。
+     */
+    candidatePool: semantic.candidatePool,
+    /*
+     * 重排序参数（2026-12-09 第 6 步先递进去，第 8 步才接 vec-rerank.mjs）。
+     * 现在 vec-inject 不读这几个键，传 getter 不产生任何行为变化；
+     * 但缺了它们，第 8 步一接就是 `cfg.rerankEnabled is not a function`。
+     */
+    rerankEnabled: semantic.rerankEnabled,
+    rerankModelId: semantic.rerankModelId,
+    rerankCandidates: semantic.rerankCandidates,
+    rerankTimeoutMs: semantic.rerankTimeoutMs,
+    // 第 8 步接上的真正打分函数 —— 缺了它 rerankHits 会静默走原序（opt.rank 不是函数）
+    rank: semantic.rank,
   });
   } catch (e) {
     log.error(`记忆注入层加载失败（不影响落库与梦境）：${e instanceof Error ? e.message : e}`);
@@ -558,7 +716,7 @@ export function apply(ctx, config) {
   ctx.tools.register(dreamLatestTool);
   log.info("已注册 dream_latest 工具（最近梦境查询）");
   // 配置 remote（设置页读写）+ typert manifest。
-  new DreamingService(ctx, scope, engine, ctx.get("llm"));
+  new DreamingService(ctx, scope, engine, ctx.get("llm"), semanticHooks);
   ctx.effect(() => ctx.typert.register(MANIFEST), "dsh-dreaming: typert manifest");
 
   /**
@@ -615,25 +773,6 @@ export function apply(ctx, config) {
     }
   }
 
-  /**
-   * 后台下载模型（设置页按钮触发）。
-   *
-   * 直接走 EmbedClient.start()：它会先解析（触发下载）、再 fork 子进程。
-   * 下完模型索引会自动接着跑，不用用户再点一次。
-   */
-  async function runModelDownload() {
-    if (downloadProgress) return; // 已经在下了
-    log.info("手动触发模型下载");
-    // 先清掉上次的失败态，否则 start() 里 modelPath 为空会重新解析
-    embedClient.modelError = null;
-    try {
-      await embedClient.start();
-      if (!embedClient.modelError) memHandle?.ensureVecReady?.();
-    } finally {
-      downloadProgress = null;
-    }
-  }
-
   // web 端数据通道：梦境 Tab 查询 + 手动触发。
   // 2026-08-17：authority 由 "loopback" 改为 "trusted" —— 走 connection 全局
   // trustedHosts（LAN IP 10.5.20.253 / 域名已在 profiles/web/cordis.patch.yml
@@ -670,32 +809,149 @@ export function apply(ctx, config) {
            */
           const model = await modelStatus();
           const enabled = semantic.enabled();
+          /*
+           * 语义设置页要的元状态（2026-12-09 第 6 步）。
+           * 三个开关分支都必须带上 —— 缺一个，页面在「开关关着」时
+           * 就不知道该显示哪个模型、需不需要重建。
+           *
+           * needsRebuild 是这次新加的：指纹不符时 ensureVecReady 只置标记、
+           * 不自动重建；不把它带出来，页面就只能看到「已启用 + 索引 0 条」。
+           */
+          const semanticState = {
+            semanticModelId: semantic.modelId(),
+            semanticDeviceConfig: semantic.device(),
+            semanticDevice: embedClient.device ?? null,
+            fallback: embedClient.fallback === true,
+            needsRebuild: memHandle?.needsRebuild?.() === true,
+            rebuildReason: memHandle?.rebuildReason?.() ?? null,
+            rebuilding: memHandle?.rebuilding?.() === true,
+            rerankEnabled: semantic.rerankEnabled(),
+            rerankModelId: semantic.rerankModelId(),
+          };
           if (!enabled) {
-            return { ok: true, value: { enabled: false, autoInject: semantic.autoInject(), phase: "idle", pending: 0, indexed: 0, total: 0, model } };
+            return { ok: true, value: { enabled: false, autoInject: semantic.autoInject(), phase: "idle", pending: 0, indexed: 0, total: 0, model, ...semanticState } };
           }
           // 探一次 —— 用户可能刚从设置页打开开关，同步器还没被创建
           memHandle?.ensureVecReady?.();
           const sync = memHandle?.sync ?? null;
           if (!sync) {
-            return { ok: true, value: { enabled: true, autoInject: semantic.autoInject(), phase: "idle", pending: 0, indexed: 0, total: 0, unavailable: true, model } };
+            return { ok: true, value: { enabled: true, autoInject: semantic.autoInject(), phase: "idle", pending: 0, indexed: 0, total: 0, unavailable: true, model, ...semanticState } };
           }
-          return { ok: true, value: { ...sync.status({ enabled: true, autoInject: semantic.autoInject() }), model } };
+          return { ok: true, value: { ...sync.status({ enabled: true, autoInject: semantic.autoInject(), model }), ...semanticState } };
         }
         case "downloadModel": {
           /*
-           * 手动触发模型下载（设置页「下载」按钮）。
-           * 立即返回，真正的下载在后台跑；进度由 vectorStatus 轮询取。
+           * 手工下载模型（2026-12-09 第 9 步，设置页「下载」按钮）。
+           *
+           * 只接 modelId，不接路径：MODEL_CATALOG 是唯一真相。
+           * 立即返回，真正的下载在 vec-download 的单例里跑；进度走
+           * modelDownloadStatus（1.2s 轮询，比拉整张清单轻）。
+           *
+           * 与「语义检索是否启用」无关 —— 用户完全可以先把模型下好再开开关。
+           * 串行是硬要求：2 核 16G 上并发下载只会互相拖死。
            */
-          if (!semantic.enabled()) return { ok: true, value: { started: false, reason: "语义检索未启用" } };
-          runModelDownload().catch((e) => log.error(`下载模型失败：${e instanceof Error ? e.message : e}`));
-          return { ok: true, value: { started: true } };
+          const dlModelId = typeof p.modelId === "string" ? p.modelId.trim() : "";
+          /*
+           * 和 embedClient 的自动下载互斥：两条路径都会写同一个模型目录，
+           * 同时跑等于两个进程抢同一批文件。这里先挡一手。
+           */
+          if (downloadProgress) {
+            return { ok: true, value: { started: false, reason: "嵌入子进程正在自动下载模型，等它结束再试", status: downloadStatus() } };
+          }
+          const dlDir = config?.semanticModelDir?.get?.() || undefined;
+          const dlResult = startDownload({
+            modelId: dlModelId,
+            dir: dlDir,
+            onDone: (st) => {
+              if (st.state === "done") {
+                log.info(`模型下载完成：${st.modelId} → ${st.filePath}`);
+                // 下的正是当前在用的模型才值得重启子进程；别的模型等用户选中再说
+                if (st.modelId && st.modelId === semantic.modelId()) memHandle?.ensureVecReady?.();
+              } else {
+                log.warn(`模型下载失败（${st.modelId}）：${st.error}`);
+              }
+            },
+          });
+          if (dlResult.started) log.info(`开始下载模型：${dlModelId}`);
+          return { ok: true, value: dlResult };
         }
+        case "modelDownloadStatus":
+          // 极轻量：只回下载器快照，不 stat 文件、不探模型。下载期间专用。
+          return { ok: true, value: downloadStatus() };
         case "vectorPause":
           memHandle?.sync?.pause();
           return { ok: true, value: { paused: true } };
         case "vectorResume":
           memHandle?.sync?.resume();
           return { ok: true, value: { paused: false } };
+
+        case "vecModelList": {
+          /*
+           * 模型清单下发给前端（2026-12-09 第 6 步）。
+           * 前端 bundle 拿不到服务端文件，下拉框的 7 embed + 2 rerank 只能靠这里。
+           * path 只回文件名（不回绝对路径）：页面只需要「本机有没有、多大」。
+           */
+          const dir = config?.semanticModelDir?.get?.() || undefined;
+          const brief = (m) => ({
+            id: m.id,
+            label: m.label,
+            kind: m.kind,
+            dim: m.dim,
+            sizeLabel: m.sizeLabel,
+            bytes: m.bytes,
+            available: m.available === true,
+            file: m.file,
+            prompt: m.prompt,
+            maxChars: m.maxChars,
+            note: m.note,
+            localFile: m.localPath ? String(m.localPath).split("/").pop() : null,
+          });
+          return {
+            ok: true,
+            value: {
+              embed: embedModels(dir).map(brief),
+              rerank: rerankModels(dir).map(brief),
+              /*
+               * 下载状态内嵌（2026-12-09 第 9 步）：设置页首次渲染就能知道
+               * 「是不是有下载在跑」，不必额外打一次 modelDownloadStatus。
+               * 之后的高频轮询走那个轻端点。
+               */
+              download: downloadStatus(),
+              current: {
+                modelId: semantic.modelId(),
+                device: semantic.device(),
+                rerankEnabled: semantic.rerankEnabled(),
+                rerankModelId: semantic.rerankModelId(),
+              },
+            },
+          };
+        }
+        case "rebuildVec": {
+          /*
+           * 手动触发全量重建（2026-12-09 第 5 步）。
+           *
+           * 立即返回，重活在后台跑；进度由 vectorStatus 的 phase=rebuilding 取。
+           * 保存 semanticModelId 本身**不会**走到这里 —— 删 2 万多条向量
+           * 要 6–13 分钟，必须用户显式点「重建索引」。
+           */
+          if (!memHandle?.rebuildVectors) {
+            return { ok: true, value: { started: false, reason: "记忆模块不可用" } };
+          }
+          /*
+           * 开关关着时 vec0 扩展根本没加载，DROP/CREATE 会直接报错。
+           * 重建的前提就是语义检索已启用，这里直接挡回去，别让用户看一条 SQL 报错。
+           */
+          if (!semantic.enabled()) {
+            return { ok: true, value: { started: false, reason: "语义检索未启用" } };
+          }
+          // 探一次：确保 vec0 扩展已 load（指纹不符时它会返回 false，但扩展已就位）
+          memHandle.ensureVecReady?.();
+          const modelId = typeof p.modelId === "string" && p.modelId ? p.modelId : semantic.modelId();
+          memHandle.rebuildVectors({ model: modelId }).then((r) => {
+            if (!r.ok) log.error(`重建语义索引失败：${r.reason}`);
+          }).catch((e) => log.error(`重建语义索引异常：${e instanceof Error ? e.message : e}`));
+          return { ok: true, value: { started: true, modelId } };
+        }
 
         case "status":
           return { ok: true, value: { nextWindow: { start: engine.windowStart, end: engine.windowEnd }, workspace: engine.workspace } };

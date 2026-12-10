@@ -44,7 +44,7 @@ const LIMIT = Number(opt("limit", "0")) || 0;
 // 每批条数 = 事务粒度 = 水位线推进粒度 = 可见性粒度。
 // 100 条实测会超过嵌入超时（100×约500ms≈50s，撞 60s 上限），
 // 首批直接失败「子进程无响应」。30 条约 15 秒，安全且进度可见。
-const BATCH = 30;
+const BATCH = 200;
 const WARMUP_RATIO = 0.2;   // 第 1 趟覆盖最近 20%
 const WARMUP_CAP = 5000;    // 但不超过 5000 条
 const THROTTLE_RATIO = 0.3; // 每批让出已用时间的 30%
@@ -141,7 +141,7 @@ async function main() {
 
     // 分批嵌入：段数会膨胀，不一次全送（否则超时线被拉到几分钟）
     const vectors = [];
-    const EMBED_BATCH = 40;
+    const EMBED_BATCH = 200;
     for (let s = 0; s < flat.length; s += EMBED_BATCH) {
       const part = flat.slice(s, s + EMBED_BATCH);
       const got = await client.embed(part);
