@@ -419,24 +419,26 @@ export function apply(ctx, config) {
    */
   const embedClient = new EmbedClient({
     log,
-    autoDownload: () => config?.semanticAutoDownload?.get?.() !== false,
-    modelDir: () => config?.semanticModelDir?.get?.() || null,
-    modelRepo: () => config?.semanticModelRepo?.get?.() || VEC_DEFAULT_REPO,
-    modelFile: () => config?.semanticModelFile?.get?.() || VEC_DEFAULT_FILE,
+    // 一律 dv() 解包：volatile 正常落盘是裸值，`x?.get?.()` 会取到 undefined。
+    autoDownload: () => dv(config?.semanticAutoDownload) !== false,
+    modelDir: () => dv(config?.semanticModelDir) || null,
+    modelRepo: () => dv(config?.semanticModelRepo) || VEC_DEFAULT_REPO,
+    modelFile: () => dv(config?.semanticModelFile) || VEC_DEFAULT_FILE,
     /*
      * 清单 id 与计算设备（2026-12-09）。
      * 两个都传函数：配置是 volatile，保存后这里立刻要读到新值；
      * 传裸值等于把启动瞬间的配置冻死在客户端上。
      * modelId 为空时 start() 会回落 env / 旧的三字段路径。
      */
-    modelId: () => config?.semanticModelId?.get?.() || null,
-    device: () => config?.semanticDevice?.get?.() || "auto",
+    modelId: () => dv(config?.semanticModelId) || null,
+    device: () => dv(config?.semanticDevice) || "auto",
     /*
      * 重排模型 id（2026-12-09 第 8 步）。
      * 只传 id，不在这里解析路径：reranker 是懒加载的可选项，
      * 路径探测交给子进程（缺文件也只是一次 rank_error，不影响嵌入启动）。
      */
-    rerankModelId: () => config?.semanticRerankModelId?.get?.() || null,
+    rerankModelId: () => dv(config?.semanticRerankModelId) || null,
+    rerankEnabled: () => dv(config?.semanticRerankEnabled) === true,
     onProgress: onDownloadProgress,
   });
 
@@ -474,6 +476,14 @@ export function apply(ctx, config) {
     if (max !== undefined && n > max) return max;
     return n;
   };
+  /**
+   * 解包配置值。volatile 字段有两种形态：
+   *   · 正常落盘 → 裸值（true / "auto" / 12）
+   *   · 解析失败/autofix → Object.freeze({ get() })
+   * 所以不能直接 `config.X.get()`，也不能直接 `config.X`，必须两种都认。
+   * （2026-12-14：重排开关曾因写成 `config.X?.get?.()` 而在裸值下恒为假。）
+   */
+  const dv = (x) => (x && typeof x === "object" && typeof x.get === "function" ? x.get() : x);
 
   const semantic = {
     enabled: () => config?.semanticEnabled?.get?.() === true,
@@ -491,15 +501,19 @@ export function apply(ctx, config) {
      * 这四个是「后端逻辑要读、但此前只有 Config 定义没有访问器」的字段 ——
      * 少了它们，setConfig 白名单收得进去，后端仍然走硬编码默认值。
      */
-    modelId: () => String(config?.semanticModelId?.get?.() || ""),
+    // ⚠️ 一律用 dv() 解包，不能写 `config?.X?.get?.()`：
+    // volatile 字段**只在解析失败/autofix 时**才是 {get()} 包装器，正常落盘的是裸值。
+    // 裸值没有 .get，`x?.get?.()` 直接是 undefined —— 重排开关因此恒为假，
+    // 语义注入日志里看不到 rerank 那一行（2026-12-14 实测：命中 24 条却只报 318ms）。
+    modelId: () => String(dv(config?.semanticModelId) || ""),
     device: () => {
-      const d = String(config?.semanticDevice?.get?.() || "auto").trim().toLowerCase();
+      const d = String(dv(config?.semanticDevice) || "auto").trim().toLowerCase();
       return d === "gpu" || d === "cpu" ? d : "auto";
     },
-    rerankEnabled: () => config?.semanticRerankEnabled?.get?.() === true,
-    rerankModelId: () => String(config?.semanticRerankModelId?.get?.() || "bge-reranker-v2-m3-q8"),
-    rerankCandidates: () => numCfg(config?.semanticRerankCandidates?.get?.(), 12, 4, 48),
-    rerankTimeoutMs: () => numCfg(config?.semanticRerankTimeoutMs?.get?.(), 400, 100, 3000),
+    rerankEnabled: () => dv(config?.semanticRerankEnabled) === true,
+    rerankModelId: () => String(dv(config?.semanticRerankModelId) || "bge-reranker-v2-m3-q8"),
+    rerankCandidates: () => numCfg(dv(config?.semanticRerankCandidates), 12, 4, 48),
+    rerankTimeoutMs: () => numCfg(dv(config?.semanticRerankTimeoutMs), 1000, 100, 3000),
     /**
      * 打分函数（2026-12-09 第 8 步）。
      * vec-rerank.mjs 只认「能拿分数」这一件事，进程/IPC/降级全在 EmbedClient 里。
@@ -1014,4 +1028,3 @@ export function apply(ctx, config) {
   });
   log.info(`梦境引擎已启动（工作区 ${engine.workspace}，窗口 ${engine.windowStart}-${engine.windowEnd}）`);
 }
-
