@@ -646,6 +646,17 @@ export function apply(ctx, config) {
       semanticModelDir: config.semanticModelDir.get(),
       semanticModelRepo: config.semanticModelRepo.get(),
       semanticModelFile: config.semanticModelFile.get(),
+      // ── 语义设置页重构（2026-12-09）新增六项 ──
+      // 这份 scope.get() 是手写白名单，不是通用快照：漏一个字段，
+      // 上面 getConfig 的 `v(snap?.X)` 就是 undefined → 判定回落默认值。
+      // 症状专挑默认值非 false 的字段显形：重排序默认 false，存了 true 却读回 false
+      // （2026-12-14 排查，cordis.patch.yml 里明明是 true）。
+      semanticModelId: config.semanticModelId.get(),
+      semanticDevice: config.semanticDevice.get(),
+      semanticRerankEnabled: config.semanticRerankEnabled.get(),
+      semanticRerankModelId: config.semanticRerankModelId.get(),
+      semanticRerankCandidates: config.semanticRerankCandidates.get(),
+      semanticRerankTimeoutMs: config.semanticRerankTimeoutMs.get(),
     }),
     async update(patch) {
       const editor = ctx.get("configEditor");
@@ -1003,5 +1014,4 @@ export function apply(ctx, config) {
   });
   log.info(`梦境引擎已启动（工作区 ${engine.workspace}，窗口 ${engine.windowStart}-${engine.windowEnd}）`);
 }
-
 
